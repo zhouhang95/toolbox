@@ -1,0 +1,325 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>五星照片导入 · 静态版</title>
+<style>
+:root { color-scheme: light; font: 16px/1.5 system-ui,sans-serif; color: #153033; background: #edf3f2; }
+* { box-sizing: border-box; }
+body { margin: 0; }
+main { width: min(760px, calc(100% - 32px)); margin: clamp(24px,6vw,72px) auto; }
+h1 { font-size: clamp(28px,5vw,44px); letter-spacing: -.045em; margin: 0 0 22px; }
+h2 { font-size: 18px; margin: 0; }
+section { background: white; border: 1px solid #ccdcd9; border-radius: 16px; overflow: hidden; margin-bottom: 14px; }
+.controls,.list-heading,.footer { padding: 20px; }
+label.field { display: block; font-weight: 650; margin-bottom: 6px; }
+.path-row,.list-heading,.footer { display: flex; gap: 8px; align-items: center; }
+.path-row + label { margin-top: 16px; }
+output.path { width: 100%; min-width: 0; font: inherit; color: inherit; background: #f6f9f9; border: 1px solid #b9cbc8; padding: 9px 10px; border-radius: 8px; }
+button { font: inherit; border: 1px solid #b9cbc8; color: inherit; border-radius: 8px; padding: 8px 13px; background: white; white-space: nowrap; cursor: pointer; }
+button.primary { color: white; background: #145b54; border-color: #145b54; font-weight: 650; }
+button:enabled:hover { filter: brightness(.94); }
+button:disabled { opacity: .48; cursor: default; }
+:focus-visible { outline: 2px solid #278f81; outline-offset: 2px; }
+.list-heading h2,.footer span { margin-right: auto; }
+.folder { display: flex; align-items: center; gap: 10px; padding: 11px 20px; border-top: 1px solid #e0ebea; cursor: pointer; }
+.folder:hover { background: #f3f8f7; }
+.folder input { accent-color: #145b54; width: 17px; height: 17px; margin: 0; }
+.folder strong,.count { font-variant-numeric: tabular-nums; }
+.folder small { margin-left: auto; color: #495f60; font-size: 14px; }
+.footer { border-top: 1px solid #e0ebea; }
+#status { color: #37575a; margin: 12px 0 0; }
+#progress-box { margin: 12px 0 0; }
+progress { width: 100%; height: 12px; accent-color: #145b54; }
+#filename { font-size: 14px; overflow-wrap: anywhere; }
+#errors { color: #933523; overflow-wrap: anywhere; }
+@media (max-width: 490px) { .path-row { flex-wrap: wrap; } .controls,.list-heading,.footer { padding: 14px; } .folder { padding-inline: 14px; } }
+</style>
+</head>
+<body>
+<main>
+<h1>五星照片导入</h1>
+<section class="controls" aria-label="读取与复制位置">
+<label class="field" for="source">源卷文件夹</label>
+<div class="path-row">
+<output class="path" id="source">选择包含 PRIVATE 和 DCIM 的目录</output>
+<button type="button" id="pick-source">选择源卷文件夹</button>
+</div>
+<label class="field" for="destination">复制到</label>
+<div class="path-row">
+<output class="path" id="destination">选择保存位置</output>
+<button type="button" id="pick-destination">选择目标文件夹</button>
+</div>
+<p id="status" role="status"></p>
+<div id="progress-box" hidden>
+<label id="progress-label" for="progress"></label>
+<progress id="progress" value="0" max="1"></progress>
+<div id="filename"></div>
+</div>
+<ul id="errors" hidden></ul>
+</section>
+<section aria-labelledby="folders-title">
+<div class="list-heading">
+<h2 id="folders-title">包含五星照片的目录</h2>
+<button id="all" type="button">全选</button>
+<button id="none" type="button">清空</button>
+</div>
+<div id="folders"></div>
+<div class="footer">
+<span id="selection" class="count"></span>
+<button id="copy" type="button" class="primary">复制所选</button>
+</div>
+</section>
+</main>
+<script>
+const BASE = 0x10000;
+const RECORD_BYTES = 0xa0;
+const photoHeader = [0, 0, 0, 0, 2, 0];
+const templateHeader = [1, 0, 0, 0, 255, 255, 255, 255];
+const decoder = new TextDecoder('ascii');
+const extensions = /\.(arw|jpe?g|hif|heif|heic)$/i;
+
+function linkedDirectory(bytes, view, offset, number) {
+  const start = BASE + view.getUint16(offset + 0x40, true) * RECORD_BYTES;
+  if (!templateHeader.every((value, index) => bytes[start + index] === value)) return null;
+  const raw = bytes.subarray(start + 10, start + 0x9e);
+  const end = raw.indexOf(0);
+  const match = /^\/DCIM\/\*\*\*([^/]{5})\/DSC0\*{4}\.[a-z]+$/i
+    .exec(decoder.decode(end < 0 ? raw : raw.subarray(0, end)));
+  return match ? String(number).padStart(3, '0') + match[1] : null;
+}
+
+async function directoryAt(root, components) {
+  for (const name of components) root = await root.getDirectoryHandle(name);
+  return root;
+}
+
+async function readRatings(root) {
+  let data, dcim;
+  try {
+    const folder = await directoryAt(root, ['PRIVATE', 'DATABASE']);
+    data = await (await (await folder.getFileHandle('DATABASE.BIN')).getFile()).arrayBuffer();
+    dcim = await root.getDirectoryHandle('DCIM');
+  } catch (error) {
+    if (error.name === 'NotFoundError' || error.name === 'TypeMismatchError') {
+      throw new Error('请选择卷的根目录，里面应有 DCIM 和 PRIVATE/DATABASE/DATABASE.BIN。');
+    }
+    throw error;
+  }
+  if (data.byteLength < BASE) throw new Error('DATABASE.BIN 长度小于已知的记录区起点。');
+
+  const bytes = new Uint8Array(data);
+  const view = new DataView(data);
+  const directories = new Map();
+  for await (const folder of dcim.values()) {
+    if (folder.kind !== 'directory' || !/^[0-9]{3}.{5}$/.test(folder.name)) continue;
+    const number = Number(folder.name.slice(0, 3));
+    if (!directories.has(number)) directories.set(number, []);
+    directories.get(number).push(folder);
+  }
+
+  const byFolder = new Map();
+  const unresolved = new Map();
+  const resolved = new Set();
+  for (let offset = BASE; offset + RECORD_BYTES <= bytes.length; offset += RECORD_BYTES) {
+    if (!photoHeader.every((value, index) => bytes[offset + index] === value) || bytes[offset + 7] >> 4 !== 5) continue;
+    const id = view.getUint32(offset + 12, true);
+    const number = (id >>> 6) & 0x3ff;
+    const image = id >>> 18;
+    const key = number + '/' + image;
+    const linked = linkedDirectory(bytes, view, offset, number);
+    const candidates = (directories.get(number) || []).filter(folder => !linked || folder.name === linked);
+    if (candidates.length !== 1) {
+      unresolved.set(key, candidates.length === 0 ? 'missing' : 'ambiguous');
+      continue;
+    }
+    const folder = candidates[0];
+    if (!byFolder.has(folder)) byFolder.set(folder, new Set());
+    byFolder.get(folder).add('DSC' + String(image).padStart(5, '0'));
+    resolved.add(key);
+  }
+
+  let missing = 0, ambiguous = 0;
+  for (const [key, reason] of unresolved) {
+    if (resolved.has(key)) continue;
+    if (reason === 'missing') missing++;
+    else ambiguous++;
+  }
+  const rows = [];
+  for (const [folder, stems] of byFolder) {
+    const files = [];
+    const matched = new Set();
+    for await (const file of folder.values()) {
+      if (file.kind !== 'file' || !extensions.test(file.name)) continue;
+      const stem = file.name.replace(extensions, '').toUpperCase();
+      if (!stems.has(stem)) continue;
+      matched.add(stem);
+      files.push(file);
+    }
+    missing += stems.size - matched.size;
+    if (files.length) rows.push({name: folder.name, photos: matched.size, files});
+  }
+  rows.sort((a, b) => a.name.localeCompare(b.name));
+  return {rows, missing, ambiguous};
+}
+
+async function copyFile(source, destination) {
+  try {
+    await destination.getFileHandle(source.name);
+    return false;
+  } catch (error) {
+    if (error.name !== 'NotFoundError') throw error;
+  }
+  const file = await source.getFile();
+  const target = await destination.getFileHandle(source.name, {create: true});
+  try {
+    await file.stream().pipeTo(await target.createWritable());
+  } catch (error) {
+    try {
+      if ((await target.getFile()).size === 0) await destination.removeEntry(source.name);
+    } catch {}
+    throw error;
+  }
+  return true;
+}
+
+async function copyRows(rows, destination, onProgress, onError) {
+  const report = {copied: 0, skipped: 0, failed: 0, processed: 0};
+  const total = rows.reduce((sum, row) => sum + row.files.length, 0);
+  for (const row of rows) {
+    let folder, folderError;
+    try { folder = await destination.getDirectoryHandle(row.name, {create: true}); }
+    catch (error) { folderError = error; }
+    const subfolders = new Map();
+    for (const source of row.files) {
+      const category = /\.arw$/i.test(source.name) ? 'raw' : 'jpg';
+      const relative = row.name + '/' + category + '/' + source.name;
+      onProgress(report.processed, total, relative);
+      try {
+        if (folderError) throw folderError;
+        if (!subfolders.has(category)) {
+          subfolders.set(category, folder.getDirectoryHandle(category, {create: true}));
+        }
+        const target = await subfolders.get(category);
+        if (await copyFile(source, target)) report.copied++;
+        else report.skipped++;
+      } catch (error) {
+        report.failed++;
+        onError(relative + ' · ' + error.message);
+      }
+      report.processed++;
+      onProgress(report.processed, total, '');
+    }
+  }
+  return report;
+}
+
+const get = id => document.getElementById(id);
+const supported = typeof window.showDirectoryPicker === 'function';
+let source, destination, rows = [], busy = false;
+const selected = () => [...get('folders').querySelectorAll('input:checked')].map(input => input.value);
+const setStatus = text => { get('status').textContent = text; };
+
+function controls() {
+  const choices = selected();
+  const files = rows.filter(row => choices.includes(row.name)).reduce((sum, row) => sum + row.files.length, 0);
+  get('selection').textContent = '已选 ' + choices.length + ' 个目录 · ' + files + ' 个文件';
+  get('copy').disabled = busy || !files || !destination;
+  get('all').disabled = busy || !rows.length || rows.length === choices.length;
+  get('none').disabled = busy || !choices.length;
+  get('pick-source').disabled = get('pick-destination').disabled = busy || !supported;
+  for (const input of get('folders').querySelectorAll('input')) input.disabled = busy;
+}
+
+function renderFolders() {
+  get('folders').replaceChildren(...rows.map(row => {
+    const label = document.createElement('label');
+    label.className = 'folder';
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.value = row.name;
+    input.onchange = controls;
+    const name = document.createElement('strong');
+    name.textContent = row.name;
+    const count = document.createElement('small');
+    count.textContent = row.photos + ' 张照片 · ' + row.files.length + ' 个文件';
+    label.append(input, name, count);
+    return label;
+  }));
+  controls();
+}
+
+async function run(action) {
+  if (busy) return;
+  busy = true;
+  controls();
+  try { await action(); }
+  catch (error) { if (error.name !== 'AbortError') setStatus(error.message); }
+  finally { busy = false; controls(); }
+}
+
+function resetProgress() {
+  get('progress-box').hidden = true;
+  get('errors').replaceChildren();
+  get('errors').hidden = true;
+}
+
+get('pick-source').onclick = () => run(async () => {
+  source = await window.showDirectoryPicker({mode: 'read', id: 'five-star-volume'});
+  rows = [];
+  resetProgress();
+  get('source').textContent = source.name;
+  setStatus('正在读取所选卷的五星索引…');
+  renderFolders();
+  const result = await readRatings(source);
+  rows = result.rows;
+  renderFolders();
+  const photos = rows.reduce((sum, row) => sum + row.photos, 0);
+  const messages = ['找到 ' + rows.length + ' 个目录、' + photos + ' 张五星照片'];
+  if (result.missing) messages.push('缺少原文件 ' + result.missing + ' 张');
+  if (result.ambiguous) messages.push('目录无法唯一匹配 ' + result.ambiguous + ' 张');
+  setStatus(messages.join(' · '));
+});
+
+get('pick-destination').onclick = () => run(async () => {
+  destination = await window.showDirectoryPicker({mode: 'readwrite', startIn: 'pictures', id: 'five-star-output'});
+  get('destination').textContent = destination.name;
+});
+
+for (const [id, checked] of [['all', true], ['none', false]]) {
+  get(id).onclick = () => {
+    for (const input of get('folders').querySelectorAll('input')) input.checked = checked;
+    controls();
+  };
+}
+
+get('copy').onclick = () => run(async () => {
+  if (await source.resolve(destination) !== null) {
+    throw new Error('请选择源卷文件夹之外的复制目标。');
+  }
+  resetProgress();
+  const names = selected();
+  const chosen = rows.filter(row => names.includes(row.name));
+  const progress = (done, total, file) => {
+    get('progress').max = total;
+    get('progress').value = done;
+    get('progress-label').textContent = '已处理 ' + done + ' / ' + total + ' 个文件';
+    get('filename').textContent = file;
+  };
+  get('progress-box').hidden = false;
+  setStatus('正在复制…');
+  const result = await copyRows(chosen, destination, progress, message => {
+    const item = document.createElement('li');
+    item.textContent = message;
+    get('errors').append(item);
+    get('errors').hidden = false;
+  });
+  setStatus('已复制 ' + result.copied + ' 个 · 跳过同名 ' + result.skipped + ' 个 · 失败 ' + result.failed + ' 个');
+});
+
+if (!supported) setStatus('请在桌面版 Chrome 或 Edge 中直接打开此 HTML 文件。');
+controls();
+</script>
+</body>
+</html>
